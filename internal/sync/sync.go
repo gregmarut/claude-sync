@@ -26,6 +26,10 @@ import (
 
 const defaultWorkers = 10
 
+// mtimeManifestKey is the remote storage key for the file modification time manifest.
+// Uses _meta/ prefix so it is excluded from regular file sync.
+const mtimeManifestKey = "_meta/mtimes.json.age"
+
 type Syncer struct {
 	storage    storage.Storage
 	encryptor  *crypto.Encryptor
@@ -221,6 +225,11 @@ func (s *Syncer) Push(ctx context.Context) (*SyncResult, error) {
 		return result, fmt.Errorf("failed to save state: %w", err)
 	}
 
+	//upload mtime manifest so pull can restore original file timestamps
+	if err := s.uploadMtimeManifest(ctx); err != nil {
+		s.log("warning: failed to upload mtime manifest: %v", err)
+	}
+
 	return result, nil
 }
 
@@ -240,6 +249,9 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 		return result, nil
 	}
 
+	//download mtime manifest to restore original file timestamps
+	mtimeManifest := s.downloadMtimeManifest(ctx)
+
 	// Build remote file map
 	remoteFiles := make(map[string]storage.ObjectInfo)
 	for _, obj := range remoteObjects {
@@ -248,8 +260,8 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 			continue
 		}
 		localPath := s.localPath(obj.Key)
-		// Skip external files (handled by MCP sync)
-		if strings.HasPrefix(localPath, "_external/") {
+		// Skip external files (handled by MCP sync) and internal metadata files
+		if strings.HasPrefix(localPath, "_external/") || strings.HasPrefix(localPath, "_meta/") {
 			continue
 		}
 		// Skip excluded paths
@@ -269,6 +281,7 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 	type downloadTask struct {
 		localPath string
 		remoteObj storage.ObjectInfo
+		modTime   time.Time // original mtime from manifest, or zero if not available
 	}
 	var toDownload []downloadTask
 
@@ -305,7 +318,11 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 		}
 
 		if shouldDownload {
-			toDownload = append(toDownload, downloadTask{localPath, remoteObj})
+			var modTime time.Time
+			if mtimeManifest != nil {
+				modTime = mtimeManifest[localPath]
+			}
+			toDownload = append(toDownload, downloadTask{localPath, remoteObj, modTime})
 		}
 	}
 
@@ -333,7 +350,12 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 					Total:   total,
 				})
 
-				if err := s.downloadFile(ctx, task.localPath, task.remoteObj.Key); err != nil {
+				//prefer manifest mtime; fall back to remote object LastModified
+				mtime := task.remoteObj.LastModified
+				if !task.modTime.IsZero() {
+					mtime = task.modTime
+				}
+				if err := s.downloadFile(ctx, task.localPath, task.remoteObj.Key, mtime); err != nil {
 					s.progress(ProgressEvent{
 						Action: "download",
 						Path:   task.localPath,
@@ -403,7 +425,7 @@ func (s *Syncer) uploadFile(ctx context.Context, relativePath string) error {
 	return nil
 }
 
-func (s *Syncer) downloadFile(ctx context.Context, relativePath, remoteKey string) error {
+func (s *Syncer) downloadFile(ctx context.Context, relativePath, remoteKey string, remoteModTime time.Time) error {
 	// Download
 	encrypted, err := s.storage.Download(ctx, remoteKey)
 	if err != nil {
@@ -436,6 +458,11 @@ func (s *Syncer) downloadFile(ctx context.Context, relativePath, remoteKey strin
 		return fmt.Errorf("failed to write file: %w", err)
 	}
 
+	// Restore the original modification time so conversation ordering is preserved
+	if !remoteModTime.IsZero() {
+		_ = os.Chtimes(fullPath, remoteModTime, remoteModTime)
+	}
+
 	// Update state
 	info, _ := os.Stat(fullPath)
 	hash, _ := HashFile(fullPath)
@@ -450,7 +477,7 @@ func (s *Syncer) handleConflict(ctx context.Context, relativePath string, remote
 
 	// Download remote version with conflict suffix
 	conflictPath := relativePath + ".conflict." + time.Now().Format("20060102-150405")
-	if err := s.downloadFile(ctx, conflictPath, remoteObj.Key); err != nil {
+	if err := s.downloadFile(ctx, conflictPath, remoteObj.Key, remoteObj.LastModified); err != nil {
 		return fmt.Errorf("failed to save conflict file: %w", err)
 	}
 
@@ -514,8 +541,8 @@ func (s *Syncer) PreviewPull(ctx context.Context) (*PullPreview, error) {
 			continue
 		}
 		localPath := s.localPath(obj.Key)
-		// Skip external files (handled by MCP sync)
-		if strings.HasPrefix(localPath, "_external/") {
+		// Skip external files (handled by MCP sync) and internal metadata files
+		if strings.HasPrefix(localPath, "_external/") || strings.HasPrefix(localPath, "_meta/") {
 			continue
 		}
 		if s.isExcluded(localPath) {
@@ -621,8 +648,8 @@ func (s *Syncer) Diff(ctx context.Context) ([]DiffEntry, error) {
 			continue
 		}
 		localPath := s.localPath(obj.Key)
-		// Skip external files (handled by MCP sync)
-		if strings.HasPrefix(localPath, "_external/") {
+		// Skip external files (handled by MCP sync) and internal metadata files
+		if strings.HasPrefix(localPath, "_external/") || strings.HasPrefix(localPath, "_meta/") {
 			continue
 		}
 		if s.isExcluded(localPath) {
@@ -912,6 +939,63 @@ func (s *Syncer) MCPStatus(ctx context.Context) (*MCPStatusResult, error) {
 	result.HasChanges = stateFile == nil || stateFile.Hash != newHash
 
 	return result, nil
+}
+
+// buildMtimeManifest returns a snapshot of all tracked file modification times.
+func (s *Syncer) buildMtimeManifest() map[string]time.Time {
+	s.state.mu.Lock()
+	defer s.state.mu.Unlock()
+	manifest := make(map[string]time.Time, len(s.state.Files))
+	for path, fs := range s.state.Files {
+		if !fs.ModTime.IsZero() {
+			manifest[path] = fs.ModTime
+		}
+	}
+	return manifest
+}
+
+// uploadMtimeManifest encrypts and uploads the mtime manifest to remote storage.
+func (s *Syncer) uploadMtimeManifest(ctx context.Context) error {
+	data, err := json.Marshal(s.buildMtimeManifest())
+	if err != nil {
+		return fmt.Errorf("failed to marshal mtime manifest: %w", err)
+	}
+	compressed, err := gzipCompress(data)
+	if err != nil {
+		return fmt.Errorf("failed to compress mtime manifest: %w", err)
+	}
+	encrypted, err := s.encryptor.Encrypt(compressed)
+	if err != nil {
+		return fmt.Errorf("failed to encrypt mtime manifest: %w", err)
+	}
+	if err := s.storage.Upload(ctx, mtimeManifestKey, encrypted); err != nil {
+		return fmt.Errorf("failed to upload mtime manifest: %w", err)
+	}
+	return nil
+}
+
+// downloadMtimeManifest fetches and decrypts the mtime manifest from remote storage.
+// Returns nil (not an error) when no manifest exists yet.
+func (s *Syncer) downloadMtimeManifest(ctx context.Context) map[string]time.Time {
+	encrypted, err := s.storage.Download(ctx, mtimeManifestKey)
+	if err != nil {
+		return nil
+	}
+	data, err := s.encryptor.Decrypt(encrypted)
+	if err != nil {
+		return nil
+	}
+	if isGzipped(data) {
+		data, err = gzipDecompress(data)
+		if err != nil {
+			return nil
+		}
+	}
+	var manifest map[string]time.Time
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return nil
+	}
+	return manifest
 }
 
 // isGzipped checks if data starts with the gzip magic number (0x1f 0x8b).
