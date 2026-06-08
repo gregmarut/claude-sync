@@ -194,10 +194,10 @@ func TestPushUploadsNewFiles(t *testing.T) {
 		t.Errorf("Unexpected errors: %v", result.Errors)
 	}
 
-	// Verify files exist in mock storage with .age suffix
+	// Verify files exist in mock storage with .age suffix (2 user files + 1 mtime manifest)
 	objs, _ := env.store.List(ctx, "")
-	if len(objs) != 2 {
-		t.Errorf("Expected 2 objects in storage, got %d", len(objs))
+	if len(objs) != 3 {
+		t.Errorf("Expected 3 objects in storage, got %d", len(objs))
 	}
 	for _, obj := range objs {
 		if !strings.HasSuffix(obj.Key, ".age") {
@@ -257,10 +257,16 @@ func TestPushDeletesRemovedFiles(t *testing.T) {
 		t.Errorf("Expected 1 delete, got %d", len(result.Deleted))
 	}
 
-	// Verify removed from storage
+	// Verify user file removed from storage (only mtime manifest remains)
 	objs, _ := env.store.List(ctx, "")
-	if len(objs) != 0 {
-		t.Errorf("Expected 0 objects in storage after delete, got %d", len(objs))
+	userObjs := 0
+	for _, obj := range objs {
+		if !strings.HasPrefix(obj.Key, "_meta/") {
+			userObjs++
+		}
+	}
+	if userObjs != 0 {
+		t.Errorf("Expected 0 user objects in storage after delete, got %d", userObjs)
 	}
 }
 

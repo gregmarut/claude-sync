@@ -108,10 +108,10 @@ func TestSyncerPush_NewFiles(t *testing.T) {
 		t.Errorf("Expected 2 uploads, got %d: %v", len(result.Uploaded), result.Uploaded)
 	}
 
-	// Verify files exist in mock storage
+	// Verify files exist in mock storage (2 user files + 1 mtime manifest)
 	objs, _ := store.List(ctx, "")
-	if len(objs) != 2 {
-		t.Errorf("Expected 2 objects in storage, got %d", len(objs))
+	if len(objs) != 3 {
+		t.Errorf("Expected 3 objects in storage, got %d", len(objs))
 	}
 }
 
